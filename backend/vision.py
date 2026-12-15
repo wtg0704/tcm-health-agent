@@ -65,3 +65,36 @@ def analyze_image(image_data_url: str, task: str = "tongue", user_message: str =
         temperature=0.3,
     )
     return resp.choices[0].message.content
+
+
+def analyze_image_stream(image_data_url: str, task: str = "tongue", user_message: str = ""):
+    """流式版多模态分析：逐 token 生成（供 SSE 接口用，实现打字机效果）。
+
+    参数与返回同 analyze_image，但返回的是 token 迭代器而非完整文本。
+    """
+    if not DASHSCOPE_API_KEY:
+        raise RuntimeError("未配置 DASHSCOPE_API_KEY，请在项目根 .env 中设置")
+
+    prompt = _TASK_PROMPTS.get(task, _TASK_PROMPTS["tongue"])
+    if user_message:
+        prompt = f"{prompt}\n\n用户补充说明：{user_message}"
+
+    client = OpenAI(api_key=DASHSCOPE_API_KEY, base_url=DASHSCOPE_BASE_URL)
+    stream = client.chat.completions.create(
+        model=DASHSCOPE_VL_MODEL,
+        messages=[{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": image_data_url}},
+            ],
+        }],
+        temperature=0.3,
+        stream=True,
+    )
+    for chunk in stream:
+        if not chunk.choices:
+            continue
+        delta = chunk.choices[0].delta.content
+        if delta:
+            yield delta

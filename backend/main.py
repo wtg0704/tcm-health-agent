@@ -23,10 +23,13 @@ from .schemas import (
     UserCreateRequest, UserResponse, LoginRequest,
     VisionRequest, VisionResponse,
 )
-from .constitution import calculate_constitution, get_questions
+from .constitution import (
+    calculate_constitution, get_questions,
+    get_constitution_description, get_health_tips,
+)
 from .rag_pipeline import ensure_loaded
 from .agent_router import run_agent, run_agent_stream
-from .vision import analyze_image, VISION_DISCLAIMER
+from .vision import analyze_image, analyze_image_stream, VISION_DISCLAIMER
 
 from contextlib import asynccontextmanager
 
@@ -273,7 +276,11 @@ def update_profile(req: ProfileUpdateRequest, user_id: str = None, db: Session =
     db.commit()
     db.refresh(profile)
 
-    # 获取体质信息
+    return _build_profile_response(db, user_id, profile)
+
+
+def _build_profile_response(db: Session, user_id: str, profile: HealthProfile) -> ProfileResponse:
+    """组装画像响应（BMI等级/今日建议/雷达数据），保存与查询共用"""
     constitution = db.query(ConstitutionResult).filter(
         ConstitutionResult.user_id == user_id
     ).order_by(ConstitutionResult.created_at.desc()).first()
@@ -326,6 +333,39 @@ def update_profile(req: ProfileUpdateRequest, user_id: str = None, db: Session =
         daily_tip=daily_tip,
         radar_data=radar_data,
     )
+
+
+@app.get("/api/constitution/result/{user_id}", response_model=ConstitutionAssessResponse)
+def get_constitution_result(user_id: str, db: Session = Depends(get_db)):
+    """查询最近一次体质辨识结果（页面刷新后回显用）"""
+    record = (
+        db.query(ConstitutionResult)
+        .filter(ConstitutionResult.user_id == user_id)
+        .order_by(ConstitutionResult.created_at.desc())
+        .first()
+    )
+    if not record:
+        raise HTTPException(status_code=404, detail="暂无体质辨识记录")
+    scores = record.scores or {}
+    return ConstitutionAssessResponse(
+        constitution_type=record.constitution_type,
+        type_description=get_constitution_description(record.constitution_type),
+        sub_scores=scores,
+        health_tips=get_health_tips(record.constitution_type),
+        radar_data=RadarData(
+            labels=list(scores.keys()),
+            values=list(scores.values()),
+        ),
+    )
+
+
+@app.get("/api/profile/{user_id}", response_model=ProfileResponse)
+def get_profile(user_id: str, db: Session = Depends(get_db)):
+    """查询用户健康画像（页面刷新后回显用）"""
+    profile = db.query(HealthProfile).filter(HealthProfile.user_id == user_id).first()
+    if not profile:
+        raise HTTPException(status_code=404, detail="暂无健康画像记录")
+    return _build_profile_response(db, user_id, profile)
 
 
 # ==================== 知识问答（核心） ====================
@@ -418,6 +458,35 @@ def vision_analyze(req: VisionRequest):
         raise HTTPException(status_code=500, detail=f"图片分析失败: {str(e)}")
 
     return VisionResponse(answer=answer, task=req.task, disclaimer=VISION_DISCLAIMER)
+
+
+@app.post("/api/vision/stream")
+def vision_stream(req: VisionRequest):
+    """流式多模态接口：逐 token 推送 SSE 事件（打字机效果），格式与 /api/chat/stream 一致"""
+    db = SessionLocal()
+    user = db.query(User).filter(User.id == req.user_id).first()
+    db.close()
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在，请先创建用户")
+
+    def generate():
+        try:
+            yield f"data: {json.dumps({'type': 'status', 'content': '🔬 正在分析图片…\n\n'}, ensure_ascii=False)}\n\n"
+            for tok in analyze_image_stream(req.image_data_url, req.task, req.message or ""):
+                yield f"data: {json.dumps({'type': 'token', 'content': tok}, ensure_ascii=False)}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'sources': [], 'agent_trace': {}, 'disclaimer': VISION_DISCLAIMER}, ensure_ascii=False)}\n\n"
+        except Exception as e:
+            yield f"data: {json.dumps({'type': 'token', 'content': f'图片分析失败：{str(e)}'}, ensure_ascii=False)}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'sources': [], 'agent_trace': {}, 'disclaimer': VISION_DISCLAIMER}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 # ==================== 对话历史 ====================
